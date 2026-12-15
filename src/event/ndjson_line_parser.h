@@ -21,6 +21,7 @@ namespace internal {
 // Result of parsing a single NDJSON line.
 struct LineParseResult {
   bool is_keepalive = false;
+  bool explicit_singleton = false;
   RawEvent event;
   // Pre-parsed JSON of the "data" field. Passed downstream to decoders
   // so that JSON is parsed exactly once per line.

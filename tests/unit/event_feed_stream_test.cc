@@ -7,6 +7,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include "ccsparser/event_feed_stream.h"
 
@@ -106,6 +107,105 @@ TEST(EventFeedStreamTest, StopsBeforeRecordsAfterCallbackOrFailure) {
   EventFeedStreamDecoder corrupt(*corrupt_session, 1024);
   EXPECT_EQ(corrupt.Feed("{invalid}\n").code(), StatusCode::kCorruptedInput);
   EXPECT_FALSE(corrupt_session->cursor().contiguous);
+}
+
+constexpr char kTerminal[] =
+    R"({"type":"contest","id":null,"token":"39","data":{"id":"demo","penalty_time":"0:20:00","scoreboard_thaw_time":null,"extension":42}})"
+    "\n"
+    R"({"type":"state","id":null,"token":"46","data":{"finalized":"2026-12-15T04:50:00Z","thawed":"2026-12-15T04:53:31.000Z","end_of_updates":"2026-12-15T04:53:31.000Z"}})"
+    "\n";
+constexpr char kEcho[] =
+    R"({"type":"contest","token":"47","id":null,"data":{"extension":42,"scoreboard_thaw_time":"2026-12-15T04:53:31+00:00","penalty_time":"0:20:00","id":"demo"}})"
+    "\n";
+
+TEST(EventFeedStreamTest, DomjudgeThawEchoPreservesTerminalCheckpoint) {
+  ParseOptions options;
+  options.error_policy = ErrorPolicy::kFailFast;
+  options.keep_event_log = false;
+  std::istringstream input(std::string(kTerminal) + "\n" + kEcho);
+  auto result = EventFeedParser::ParseStream(input, options);
+  ASSERT_TRUE(result.ok()) << result.status().ToString();
+  EXPECT_EQ(result->resolved_version, ApiVersion::k2026_01);
+  EXPECT_EQ(result->cursor.event_count, 2u);
+  EXPECT_EQ(result->cursor.last_token, "46");
+  EXPECT_EQ(result->cursor.thaw_echo_token, "47");
+  EXPECT_TRUE(result->cursor.contiguous);
+  EXPECT_TRUE(result->cursor.end_of_updates);
+  EXPECT_FALSE(result->store.GetContest()->scoreboard_thaw_time);
+  EXPECT_FALSE(result->ScoreboardStateForEcho("48"));
+  const auto alternate = result->ScoreboardStateForEcho("47");
+  ASSERT_TRUE(alternate);
+  EXPECT_EQ(alternate->end_of_updates, alternate->finalized);
+  EXPECT_EQ(result->store.GetState()->end_of_updates, alternate->thawed);
+  auto restored = EventFeedParser::RestoreStreamingSession(
+      std::move(result.value()), options);
+  ASSERT_TRUE(restored.ok());
+  EXPECT_FALSE(restored.value()->ConsumeLine(kEcho).ok());
+}
+
+TEST(EventFeedStreamTest, ThawEchoCanFollowRestoredTerminalCheckpoint) {
+  ParseOptions options;
+  options.version = ApiVersion::k2026_01;
+  options.keep_event_log = false;
+  options.error_policy = ErrorPolicy::kFailFast;
+  std::istringstream input(kTerminal);
+  auto checkpoint = EventFeedParser::ParseStream(input, options);
+  ASSERT_TRUE(checkpoint.ok());
+  auto restored = EventFeedParser::RestoreStreamingSession(
+      std::move(checkpoint.value()), options);
+  ASSERT_TRUE(restored.ok());
+  ASSERT_TRUE(restored.value()->ConsumeLine(kEcho).ok());
+  EXPECT_EQ(restored.value()->cursor().thaw_echo_token, "47");
+  EXPECT_EQ(restored.value()->cursor().last_token, "46");
+}
+
+TEST(EventFeedStreamTest, DomjudgeThawEchoAcrossTransportChunks) {
+  for (const size_t split : {size_t{1}, sizeof(kEcho) / 2, sizeof(kEcho) - 1}) {
+    auto session = MakeSession();
+    int calls = 0;
+    EventFeedStreamDecoder decoder(*session, 1024, [&](const auto &) {
+      ++calls;
+      return true;
+    });
+    const std::string echo = kEcho;
+    ASSERT_TRUE(decoder.Feed(kTerminal + echo.substr(0, split)).ok());
+    if (split != echo.size()) {
+      ASSERT_FALSE(decoder.ended());
+      ASSERT_TRUE(decoder.Feed(echo.substr(split)).ok());
+    }
+    EXPECT_TRUE(decoder.ended());
+    EXPECT_TRUE(decoder.Finish().ok());
+    EXPECT_EQ(calls, 2);
+    ASSERT_NE(session->last_applied_event(), nullptr);
+    EXPECT_EQ(session->last_applied_event()->type_str, "state");
+    EXPECT_EQ(session->cursor().thaw_echo_token, "47");
+  }
+}
+
+TEST(EventFeedStreamTest, RejectsChangesDisguisedAsThawEcho) {
+  ParseOptions options;
+  options.version = ApiVersion::k2026_01;
+  options.strict_version = true;
+  options.error_policy = ErrorPolicy::kFailFast;
+  for (const auto &[before, after] :
+       {std::pair{"0:20:00", "0:30:00"}, {"04:53:31", "04:53:30"},
+        {"+00:00", "+00:00bad"}, {"+00:00", ".0001Z"}, {"+00:00", ""},
+        {"demo", "other"}, {"42", "43"}, {"null", "\"demo\""},
+        {"47", "46"}, {"47", ""}, {"\"type\"", "\"op\":\"update\",\"type\""}}) {
+    std::istringstream input(kTerminal);
+    auto checkpoint = EventFeedParser::ParseStream(input, options);
+    ASSERT_TRUE(checkpoint.ok());
+    auto restored = EventFeedParser::RestoreStreamingSession(
+        std::move(checkpoint.value()), options);
+    ASSERT_TRUE(restored.ok());
+    std::string changed = kEcho;
+    changed.replace(changed.find(before), std::string(before).size(), after);
+    auto &session = *restored.value();
+    EXPECT_EQ(session.ConsumeLine(changed).code(), StatusCode::kCorruptedInput);
+    EXPECT_FALSE(session.cursor().thaw_echo_token);
+    EXPECT_FALSE(session.cursor().contiguous);
+    EXPECT_EQ(session.cursor().last_token, "46");
+  }
 }
 
 TEST(EventFeedStreamTest, EndOfUpdatesStopsAndRejectsTrailingRecords) {

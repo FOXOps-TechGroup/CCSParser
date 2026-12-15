@@ -51,6 +51,8 @@ struct EventCursor {
   // False once an event is rejected or ignored; rebuild before trusting the
   // store as a complete snapshot, even if later events have been applied.
   bool contiguous = true;
+  // Verified post-terminal metadata only. Never use this as a resume token.
+  std::optional<std::string> thaw_echo_token;
 };
 
 }  // namespace ccsparser

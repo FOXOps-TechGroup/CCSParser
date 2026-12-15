@@ -225,6 +225,11 @@ StatusOr<AbsoluteTime> ParseAbsTime(std::string_view s) {
     }
   }
 
+  if (pos != s.size()) {
+    return Status(StatusCode::kParseError,
+                  "Invalid TIME suffix: " + std::string(s));
+  }
+
   // Convert to epoch milliseconds using a simplified calculation.
   // days since epoch using civil calendar.
   auto civil_days = [](int y, int m, int d) -> int64_t {

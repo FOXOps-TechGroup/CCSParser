@@ -20,10 +20,29 @@
 #include "ccsparser/parse_options.h"
 #include "ccsparser/status.h"
 #include "ccsparser/types.h"
+#include "src/core/time_utils.h"
 #include "src/event/ndjson_line_parser.h"
 #include "src/profile/version_profile.h"
 
 namespace ccsparser {
+
+std::optional<State> ParseResult::ScoreboardStateForEcho(
+    std::string_view token) const {
+  if (!cursor.contiguous || !cursor.end_of_updates ||
+      !cursor.thaw_echo_token || *cursor.thaw_echo_token != token) {
+    return std::nullopt;
+  }
+  const auto* state = store.GetState();
+  if (!state || !state->thawed || !state->end_of_updates) return std::nullopt;
+
+  // DOMjudge can date the REST end at finalization and the feed end at thaw.
+  State alternate = *state;
+  if (state->finalized && state->end_of_updates == state->thawed &&
+      state->finalized->epoch_ms <= state->thawed->epoch_ms) {
+    alternate.end_of_updates = state->finalized;
+  }
+  return alternate;
+}
 
 struct StreamingParseSession::Impl {
   ParseOptions options;
@@ -58,6 +77,45 @@ struct StreamingParseSession::Impl {
         cursor.last_event_id = event.id;
     }
     last_applied_event = std::move(event);
+  }
+
+  // DOMjudge 10 can send the contest thaw timestamp just after its terminal
+  // state. Verify a single redundant notification without applying an event.
+  bool AcceptThawEcho(const internal::LineParseResult& line) {
+    const auto& event = line.event;
+    if (resolved_version != ApiVersion::k2026_01 || !cursor.contiguous ||
+        cursor.thaw_echo_token || !line.explicit_singleton ||
+        event.type_str != "contest" || !event.token || event.token->empty() ||
+        event.token == cursor.last_token) {
+      return false;
+    }
+    const auto* contest = store.GetContest();
+    const auto* state = store.GetState();
+    if (!contest || contest->source_data_json.empty() || !state ||
+        !state->end_of_updates || !state->thawed) {
+      return false;
+    }
+    const auto& data = line.parsed_data;
+    const auto time = data.find("scoreboard_thaw_time");
+    if (time == data.end() || !time->is_string()) return false;
+    const auto& timestamp = time->get_ref<const std::string&>();
+    const auto zone = timestamp.find_first_of("Z+-", 19);
+    if (zone == std::string::npos || zone > 23) return false;
+    const auto thaw = internal::ParseAbsTime(timestamp);
+    if (!thaw.ok() || thaw.value() != *state->thawed) return false;
+
+    auto previous =
+        nlohmann::json::parse(contest->source_data_json, nullptr, false);
+    if (!previous.is_object() || !previous.contains("id") ||
+        previous.at("id") != contest->id ||
+        (previous.contains("scoreboard_thaw_time") &&
+         !previous.at("scoreboard_thaw_time").is_null())) {
+      return false;
+    }
+    previous["scoreboard_thaw_time"] = *time;
+    if (previous != data) return false;
+    cursor.thaw_echo_token = event.token;
+    return true;
   }
 
   Status ApplyEvent(internal::LineParseResult& lr) {
@@ -229,6 +287,14 @@ struct StreamingParseSession::Impl {
                         std::to_string(event.line_no));
     }
 
+    if (event.object_type == ObjectType::kContest &&
+        resolved_version == ApiVersion::k2026_01) {
+      auto* contest = dynamic_cast<Contest*>(dr.object.get());
+      if (contest) {
+        event.data_json = data.dump();
+        contest->source_data_json = event.data_json;
+      }
+    }
     bool end_of_updates = false;
     if (event.object_type == ObjectType::kState) {
       auto* state_obj = dynamic_cast<State*>(dr.object.get());
@@ -318,7 +384,8 @@ Status StreamingParseSession::ConsumeLine(std::string_view line) {
 
   auto& lr = parse_result.value();
 
-  if (lr.is_keepalive) {
+  if (lr.is_keepalive ||
+      (impl_->cursor.end_of_updates && impl_->AcceptThawEcho(lr))) {
     impl_->consecutive_errors = 0;
     return Status::Ok();
   }

@@ -151,6 +151,8 @@ StatusOr<LineParseResult> ParseNdjsonLine(std::string_view line,
   } else {
     result.parsed_data = std::move(*data_it);
   }
+  result.explicit_singleton = id_it != doc.end() && id_it->is_null() &&
+                              data_is_object && !doc.contains("op");
   result.event = std::move(event);
   return result;
 }

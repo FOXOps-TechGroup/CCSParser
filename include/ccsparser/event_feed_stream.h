@@ -32,7 +32,7 @@ class EventFeedStreamDecoder {
   // An unfinished line is not applied, so the previous cursor is reusable.
   Status Finish();
   bool stopped() const { return stopped_; }
-  bool ended() const { return ended_; }
+  bool ended() const { return ended_ && pending_.empty(); }
 
   private:
   StreamingParseSession &session_;

@@ -29,6 +29,10 @@ struct ParseResult {
   ContestStore store;
   EventCursor cursor;
   std::vector<Diagnostic> diagnostics;
+
+  // Alternate REST state for a verified DOMjudge thaw notification. Callers
+  // still need to check the scoreboard state and scores independently.
+  std::optional<State> ScoreboardStateForEcho(std::string_view token) const;
 };
 
 // Streaming parse session for incremental line-by-line consumption.

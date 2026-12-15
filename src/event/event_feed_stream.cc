@@ -16,7 +16,7 @@ EventFeedStreamDecoder::EventFeedStreamDecoder(StreamingParseSession &session,
       callback_(std::move(callback)), on_activity_(std::move(on_activity)) {}
 
 Status EventFeedStreamDecoder::Feed(std::string_view bytes) {
-  if (failed_ || stopped_ || ended_) {
+  if (failed_ || stopped_ || ended()) {
     return Status(StatusCode::kFailedPrecondition,
                   "Event feed decoder is no longer accepting input");
   }
@@ -27,6 +27,10 @@ Status EventFeedStreamDecoder::Feed(std::string_view bytes) {
   }
 
   while (!bytes.empty()) {
+    if (ended_ && pending_.empty() &&
+        bytes.find_first_not_of(" \t\r\n") == std::string_view::npos) {
+      return Status::Ok();
+    }
     const size_t newline = bytes.find('\n');
     const size_t count =
         newline == std::string_view::npos ? bytes.size() : newline;
@@ -58,17 +62,11 @@ Status EventFeedStreamDecoder::Feed(std::string_view bytes) {
       ended_ = session_.cursor().end_of_updates;
       if (callback_ && !callback_(session_))
         stopped_ = true;
-      if (ended_) {
-        const auto remaining = bytes.substr(newline + 1);
-        if (remaining.find_first_not_of(" \t\r\n") != std::string_view::npos) {
-          failed_ = true;
-          return Status(StatusCode::kCorruptedInput,
-                        "Event feed contained data after end_of_updates");
-        }
-      }
-      if (stopped_ || ended_)
+      if (stopped_ && !ended_)
         return Status::Ok();
     }
+    // Let the session validate any tail already received with the terminal
+    // record, even if a notification spans two transport chunks.
     bytes.remove_prefix(newline + 1);
   }
   return Status::Ok();

@@ -49,6 +49,10 @@ struct Contest : public ContestObject {
   std::optional<bool> allow_submit;
   std::optional<bool> runtime_as_score_tiebreaker;
   std::optional<std::string> warning_message;
+
+  // Canonical singleton payload for exact comparison after finalization,
+  // including extension fields even when event history is disabled.
+  std::string source_data_json;
 };
 
 struct JudgementType : public ContestObject {

@@ -184,6 +184,15 @@ identity checks, and should attach observers to the returned session. A terminal
 checkpoint remains terminal; a checkpoint with a rejected-record gap cannot be
 resumed.
 
+DOMjudge 10 can emit one final `contest` notification after
+`state.end_of_updates` when a finalized contest is thawed. For the 2026-01
+profile, CCSParser checks that only `scoreboard_thaw_time` was added or
+filled in, and that it matches the terminal state. A verified echo is
+available as `cursor.thaw_echo_token`. It does not advance `last_token`,
+change the store, or trigger another event callback. Use
+`ScoreboardStateForEcho(token)` to check the alternate REST timestamp for
+that exact notification. Other post-terminal updates remain invalid.
+
 ## Supported Object Types
 
 contest, judgement-types, languages, problems, groups, organizations, teams, persons, accounts, state, submissions, judgements, runs, clarifications, awards, commentary
